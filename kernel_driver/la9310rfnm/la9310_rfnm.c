@@ -14,6 +14,7 @@
 #include "la9310_rfnm.h"
 #include "la9310_rfnm_callback.h"
 #include "rfnm_lalib.h"
+#include "rfnm_rx_raw_trace.h"
 #include <asm/cacheflush.h>
 
 #include <linux/dma-direct.h>
@@ -684,11 +685,10 @@ static DEFINE_SPINLOCK(rfnm_usb_in_ep_lock);
 // collapsed completion rate with a live consumer and inflight work IS the wedge)
 static atomic_t rfnm_usb_in_done_cnt = ATOMIC_INIT(0);
 
-// The IN stager repoints req->buf into the memremap'd USB RX carveout (rfnm_rx_usb_buf);
-// such a pointer must NEVER reach kfree()/free_ep_req() - kfree of a carveout interior
-// pointer corrupts the allocator. Every teardown path that used free_ep_req on a
-// repointed request (endpoint disable with armed requests: set_alt, bus reset, and now
-// the per-session rearm) was a latent heap-corruption source.
+// RX assembly slots belong to individual ADC lanes. Each USB request owns a
+// separate full-size buffer until completion; the producer never exposes an
+// assembly slot to the USB controller. Retain the carveout-aware free guard
+// for defensive teardown of any request that still points into the mapping.
 static inline int rfnm_usb_buf_in_rx_carveout(const void *buf) {
 	const uint8_t *b = buf;
 	const uint8_t *base = (const uint8_t *) rfnm_rx_usb_buf;
@@ -707,14 +707,13 @@ static void rfnm_usb_req_free(struct usb_ep *ep, struct usb_request *req) {
 }
 
 
-// repoint an IN request at a ring slot for shipping; the first repoint after alloc
-// releases the request's original kmalloc'd buffer (it used to just leak here, one
-// buffer per request per endpoint (re)enable)
-static inline void rfnm_usb_req_point_at_ring(struct usb_request *req, void *ring_slot) {
-	if(req->buf && !rfnm_usb_buf_in_rx_carveout(req->buf)) {
-		kfree(req->buf);
-	}
-	req->buf = ring_slot;
+// Snapshot a completed packet into storage owned by this request. Requests
+// enter the free pool only after completion, so later ADC writes and
+// out-of-order completions on other endpoints cannot change these bytes.
+// Both request allocation sites reserve RFNM_USB_RX_PACKET_SIZE bytes.
+static inline void rfnm_usb_req_copy_from_ring(struct usb_request *req,
+		const struct rfnm_rx_usb_buf *packet) {
+	memcpy(req->buf, packet, RFNM_USB_RX_PACKET_HEAD_SIZE + packet->elem_cnt * 3);
 }
 
 // Consumer recency, honest version: a USB RX consumer is alive only while SUCCESSFUL IN
@@ -1951,7 +1950,7 @@ rfnm_in_not_starved:
 		// ship-time cc, same rule as the full-packet ship site
 		rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]].usb_cc = ++rfnm_dev->rx_usb_cb.usb_cc[la_adc_id];
 		rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]].elem_cnt = usb_write_pos;
-		rfnm_usb_req_point_at_ring(usb_ep_queue_ele->req, (uint8_t *) &rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]]);
+		rfnm_usb_req_copy_from_ring(usb_ep_queue_ele->req, &rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]]);
 		usb_ep_queue_ele->req->length = RFNM_USB_RX_PACKET_HEAD_SIZE + usb_write_pos * 3;
 		usb_ep_queue_ele->req->zero = 1;
 		rfnm_rx_seam_ship_check(la_adc_id, 1, usb_ep_queue_ele);
@@ -1960,11 +1959,8 @@ rfnm_in_not_starved:
 		list_add_tail(&usb_ep_queue_ele->head, &rfnm_usb_req_buffer_in_usb->active);
 		spin_unlock(&rfnm_usb_req_buffer_in_usb->list_lock);
 
+		// The request has its own snapshot; this lane keeps its assembly slot.
 		rfnm_dev->rx_usb_cb.adc_buf_size[la_adc_id] = 0;
-		rfnm_dev->rx_usb_cb.adc_buf[la_adc_id] = rfnm_dev->rx_usb_cb.head;
-		if(++rfnm_dev->rx_usb_cb.head == RFNM_RX_USB_BUF_SIZE) {
-			rfnm_dev->rx_usb_cb.head = 0;
-		}
 
 		rfnm_stream_stats.usb_rx_ok[0]++;
 		// r5 partials: an exactly-full packet shipped here (the boundary-aged class)
@@ -2320,6 +2316,13 @@ sched_setscheduler(current, SCHED_FIFO, &sparam);
 				continue;
 			}
 
+			if(READ_ONCE(rx_raw_trace))
+				rfnm_rx_raw_note(la_adc_raw, la_adc_cc, la_adc_size, la_phytimer,
+					READ_ONCE(rfnm_la9310_status->rx_epoch),
+					READ_ONCE(rfnm_la9310_status->rx_r_shift),
+					READ_ONCE(rfnm_la9310_status->rx_t0), la_head, la_tail, s,
+					rfnm_dev->rx_usb_cb.adc_buf_size[la_adc_id]);
+
 			// phytimer phase 1 stamp-chain validation (the 1.2 hard requirement): every sub's
 			// stamp must equal the previous sub's stamp + size x R, with R = 2^rx_r_shift / 2
 			// from the fw-published timing anchor. Validation engages only for subs of the
@@ -2403,7 +2406,7 @@ sched_setscheduler(current, SCHED_FIFO, &sparam);
 					// ship-time cc: the wire chain stays contiguous across device-side drops
 					rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]].usb_cc = ++rfnm_dev->rx_usb_cb.usb_cc[la_adc_id];
 					rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]].elem_cnt = usb_write_pos;
-					rfnm_usb_req_point_at_ring(usb_ep_queue_ele->req, (uint8_t *) &rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]]);
+					rfnm_usb_req_copy_from_ring(usb_ep_queue_ele->req, &rfnm_rx_usb_buf[rfnm_dev->rx_usb_cb.adc_buf[la_adc_id]]);
 					usb_ep_queue_ele->req->length = RFNM_USB_RX_PACKET_HEAD_SIZE + usb_write_pos * 3;
 					usb_ep_queue_ele->req->zero = 1;
 					rfnm_rx_seam_ship_check(la_adc_id, 0, usb_ep_queue_ele);
@@ -2453,20 +2456,8 @@ sched_setscheduler(current, SCHED_FIFO, &sparam);
 
 				rfnm_dev->rx_usb_cb.adc_buf_size[la_adc_id] = 0;
 				usb_write_pos = 0;
-				// advance the ring ONLY when the slot was handed to a request. On a drop the
-				// slot is reused for the next packet: advancing here made every drop burn a
-				// fresh slot, and a parked host (session start, reap stall) let head sweep
-				// the 80-slot ring over the <=64 buffers still owned by in-flight requests,
-				// rewriting them under dwc3 - the host reaped torn packets (a later packet's
-				// header under the older request's queued length), duplicate ccs and
-				// cc-contiguous stamp breaks.
-				if(usb_ep_queue_ele != NULL) {
-					rfnm_dev->rx_usb_cb.adc_buf[la_adc_id] = rfnm_dev->rx_usb_cb.head;
-
-					if(++rfnm_dev->rx_usb_cb.head == RFNM_RX_USB_BUF_SIZE) {
-						rfnm_dev->rx_usb_cb.head = 0;
-					}
-				}
+				// Keep this lane's assembly slot on both ship and drop. A shipped
+				// request contains a private snapshot and no longer references it.
 			}
 	#if 1
 			//if(q == 0 && rfnm_dev->rx_usb_cb.adc_buf[la_adc_id] == 0)
@@ -3606,11 +3597,9 @@ void rfnm_submit_usb_req_in(struct usb_ep *ep, struct usb_request *req)
 		atomic_inc(&rfnm_usb_in_done_cnt);	// rate-trigger intake
 		rfnm_ep_stats[RFNM_USB_EP_OK]++;
 
-		// rx seam tripwire: this request just finished transmitting. If the staging
-		// slot's header no longer matches the ship-time snapshot, the producer rewrote
-		// a slot still owned by an in-flight request (the head-sweep class documented
-		// at the ring-advance guard) - the wire may have carried a torn packet.
-		if (new_ele->seam_cc && rfnm_usb_buf_in_rx_carveout(req->buf)) {
+		// Keep the ownership tripwire active for request-owned buffers too.
+		// A queued packet must match its ship-time header until completion.
+		if (new_ele->seam_cc) {
 			struct rfnm_rx_usb_buf *seam_pkt = (struct rfnm_rx_usb_buf *) req->buf;
 			if (seam_pkt->usb_cc != new_ele->seam_cc || seam_pkt->phytimer != new_ele->seam_pt) {
 				rfnm_rx_seam.inflight_overwrite++;
@@ -4485,6 +4474,7 @@ static void rfnm_reset_stream_io_state(void) {
 		spin_unlock_irqrestore(&rfnm_usb_req_buffer_in->list_lock, fl_flags);
 	}
 
+	// USB uses one fixed assembly slot per ADC, not a rotating transfer ring.
 	rfnm_dev->rx_usb_cb.head = 0;
 	rfnm_dev->rx_usb_cb.cc = 0;
 	rfnm_dev->rx_usb_cb.usb_host_dropped = 0;
@@ -4512,7 +4502,8 @@ static void rfnm_reset_stream_io_state(void) {
 		// stale-prefix drain re-anchors again via its epoch flip, without error)
 		rfnm_dev->rx_la_cb.phytimer_valid[i] = 0;
 
-		rfnm_dev->rx_usb_cb.adc_buf[i] = 0;
+		// Concurrent ADC lanes must never assemble into the same storage.
+		rfnm_dev->rx_usb_cb.adc_buf[i] = i;
 		//rfnm_dev->rx_usb_cb.adc_buf_cnt[i] = RFNM_RX_USB_BUF_MULTI;
 		rfnm_dev->rx_usb_cb.adc_buf_size[i] = 0;
 		/* usb_cc/local_cc deliberately NOT reset: they must stay monotonic across stream
@@ -4645,13 +4636,11 @@ void rfnm_reset_sm(void) {
 
 void rfnm_submit_usb_req_in(struct usb_ep *ep, struct usb_request *req);
 
-// Re-mint the IN pool deficit at every stream-IO reset. ESHUTDOWN-class
-// deaths (stormy closes, teardown races) destroy pool elements permanently - the only
-// alloc site was host-driven set_alt, which USB session opens never perform, so a few
-// bad sessions ate the pool below the stall detector's reach (the terminal 0.55 Msps
-// trickle). Fresh requests get placeholder bufs (the stager repoints into the carveout
-// before arming) and enroll straight into the free pool; no endpoint state is touched
-// (device-side rearm stays absent by design - SS seq-state desync). Process context.
+// Re-mint the IN request deficit at every stream-IO reset. Teardown-class
+// completions may destroy requests, so replenish the free pool in process
+// context. Each replacement owns a full-size packet buffer, just like the
+// endpoint initialization path; a 4 KiB placeholder cannot hold the copy.
+// Endpoint state is unchanged (the host owns USB link resynchronization).
 static void rfnm_usb_in_pool_topup(void) {
 	unsigned long flags;
 	struct usb_ep_queue_ele *le;
@@ -4676,12 +4665,12 @@ static void rfnm_usb_in_pool_topup(void) {
 		if(!req) {
 			break;
 		}
-		req->buf = kmalloc(4096, GFP_KERNEL);
+		req->buf = kmalloc(RFNM_USB_RX_PACKET_SIZE, GFP_KERNEL);
 		if(!req->buf) {
 			usb_ep_free_request(ep, req);
 			break;
 		}
-		req->length = 4096;
+		req->length = RFNM_USB_RX_PACKET_SIZE;
 		req->complete = rfnm_submit_usb_req_in;
 		ne = kzalloc(sizeof(*ne), GFP_KERNEL);
 		if(!ne) {
@@ -5521,6 +5510,7 @@ static int __init la9310_rfnm_init(void)
 	dfs_rfnm_stream_stat = debugfs_create_file("stream_status", 0644, dfs_rfnm_dir, NULL, &dfs_rfnm_stream_fops);
 	debugfs_create_file("tx_health", 0444, dfs_rfnm_dir, NULL, &dfs_rfnm_tx_health_fops);
 	debugfs_create_file("l1trace", 0444, dfs_rfnm_dir, NULL, &dfs_rfnm_l1trace_fops);
+	debugfs_create_file("rx_raw_trace", 0444, dfs_rfnm_dir, NULL, &rfnm_rx_raw_fops);
 
 
 

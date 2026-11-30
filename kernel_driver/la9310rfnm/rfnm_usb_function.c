@@ -544,13 +544,10 @@ static int source_sink_start_ep_in(struct f_sourcesink *ss, struct usb_ep *ep)
 	// I have a feeling that qlen=8 might have better performances
 
 	qlen = 16;
-	// small placeholder buffer, NOT a full RX packet: the pre-queue only ever transmits
-	// zero-length markers, and the stager repoints req->buf into the RX carveout before
-	// any real ship (freeing this placeholder on first repoint). The old full-size alloc
-	// was an order-4 GFP_ATOMIC per request that simply leaked at the first repoint -
-	// tolerable once per enumeration, not per session now that the boundary reclaim
-	// re-runs this path per session.
-	size = 4096;
+	// Retain a full-size buffer per request. The producer copies completed
+	// packets here and never points USB DMA at a mutable ADC assembly slot.
+	// Initial queues remain zero-length; no uninitialized payload is sent.
+	size = RFNM_USB_RX_PACKET_SIZE;
 
 	for (i = 0; i < qlen; i++) {
 		req = ss_alloc_ep_req(ep, size);

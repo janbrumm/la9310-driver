@@ -670,6 +670,14 @@ extern uint32_t rfnm_sched_anchor_step_ticks;
 // DCS must be served by deeper VSPA decimation instead of a slower clock.
 #define RFNM_LA9310_DCS_MIN_HZ 100000000ULL	// 81.92 validated; 100 MHz keeps margin above the hang floor
 
+// Opt-in two-RX experiment: keep the existing 122.88 MHz DCS but halve ADC/DSP
+// input using the established rx_dcs bit. Change only with radio clients stopped;
+// this controls the NEXT plan, it does not reconfigure a running stream.
+static bool rx_multi_hwdiv2;
+module_param(rx_multi_hwdiv2, bool, 0644);
+MODULE_PARM_DESC(rx_multi_hwdiv2,
+	"Experimental two-RX hardware divide-by-two plan at 30.72/61.44 MS/s (default off)");
+
 // Planning result for one (rate, mode) request: the DCS target plus the chain-config knobs.
 struct rfnm_la9310_dcs_plan {
 	uint64_t dcs_freq;
@@ -694,6 +702,23 @@ static int rfnm_la9310_plan(uint64_t user_dcs_hz, uint8_t tx, uint8_t *rx, struc
 	uint8_t rx_decimation = 0;
 
 	if(!tx) {
+		unsigned int rx_count = !!rx[0] + !!rx[1] + !!rx[2] + !!rx[3];
+
+		// A/B the multi-channel software-decimator/pacing hypothesis without
+		// retuning DCS or weakening host timestamp alignment. At 61.44 MS/s
+		// this bypasses software decimation; at 30.72 MS/s it leaves one stage.
+		// Restrict the experiment to exactly two RX lanes and these two rates.
+		if(READ_ONCE(rx_multi_hwdiv2) && rx_count == 2 &&
+				(user_dcs_hz == 30720000ULL || user_dcs_hz == 61440000ULL)) {
+			plan->dcs_freq = 122880000ULL;
+			plan->rx_dcs = 1;
+			plan->rx_decimation = user_dcs_hz == 30720000ULL ? 1 : 0;
+			plan->tx_dcs = 0;
+			plan->tx_upsampling = 0;
+			plan->caps = RFNM_VSPA_CAP_STREAMING_BASE;
+			return 0;
+		}
+
 		// unified RX rate ladder: maximum VSPA decimation THE MACHINERY CAN SERVICE.
 		// Pure-FIR configs (dcs=0, full-rate input) are budget-clean up to 8x (decim 3):
 		// the fw gets 3.84 us per 768-sample chunk at DCS 200 MHz and the deep-cascade
