@@ -688,6 +688,11 @@ struct rfnm_la9310_dcs_plan {
 	uint32_t caps;		// VSPA kernel capabilities this plan requires
 };
 
+static bool rx2_image;
+static bool rx2_breakout_slot0;
+module_param(rx2_image, bool, 0644);
+MODULE_PARM_DESC(rx2_image, "Select the dedicated RX-only Breakout image at 30.72 MS/s");
+
 // Pure DCS/chain planner - the ladder math only, no hardware access, no bookkeeping. Split out of
 // rfnm_la9310_stream so SET_SAMP_RATE can validate a rate at set time with exactly the
 // rules the stream path will apply later.
@@ -861,6 +866,23 @@ int rfnm_la9310_samp_rate_ok(uint64_t user_hz) {
 }
 EXPORT_SYMBOL_GPL(rfnm_la9310_samp_rate_ok);
 
+static int rfnm_rx2_override(struct rfnm_la9310_dcs_plan *plan, uint64_t user_hz,
+			     bool tx, const uint8_t *rx)
+{
+	if (!READ_ONCE(rx2_image) || !rx2_breakout_slot0 || tx || rfnm_session.tdd_armed ||
+	    user_hz != 30720000ULL || !(rx[0] || rx[1]) || rx[2] || rx[3])
+		return 0;
+	if (!rfnm_vspa_registry_has(RFNM_VSPA_CAP_RX2_3072))
+		return -ENOENT;
+	plan->dcs_freq = 122880000ULL;
+	plan->rx_dcs = 1;
+	plan->rx_decimation = 1;
+	plan->tx_dcs = 0;
+	plan->tx_upsampling = 0;
+	plan->caps = RFNM_VSPA_CAP_RX2_3072;
+	return 0;
+}
+
 int rfnm_la9310_stream(uint64_t user_dcs_hz, uint8_t tx, uint8_t *rx) {
 
 	struct rfnm_la9310_dcs_plan plan;
@@ -884,6 +906,9 @@ int rfnm_la9310_stream(uint64_t user_dcs_hz, uint8_t tx, uint8_t *rx) {
 	if(plan_ret) {
 		return plan_ret;
 	}
+	plan_ret = rfnm_rx2_override(&plan, user_dcs_hz, tx, rx);
+	if (plan_ret)
+		return plan_ret;
 	suggested_dcs_freq = plan.dcs_freq;
 	rx_dcs = plan.rx_dcs;
 	rx_decimation = plan.rx_decimation;
@@ -1859,6 +1884,13 @@ static const struct file_operations rfnm_rtc_fops = { .read = rfnm_rtc_read, .wr
 
 static __init int rfnm_lalib_init(void)
 {
+	struct rfnm_bootconfig *cfg = memremap(RFNM_BOOTCONFIG_PHYADDR, SZ_4M, MEMREMAP_WB);
+
+	if (cfg) {
+		rx2_breakout_slot0 = cfg->daughterboard_present[0] == RFNM_DAUGHTERBOARD_PRESENT &&
+			cfg->daughterboard_eeprom[0].board_id == RFNM_DAUGHTERBOARD_BREAKOUT;
+		memunmap(cfg);
+	}
 	rfdev = (struct rfdevice *)kzalloc(sizeof(struct rfdevice), GFP_KERNEL);
 
 	selected_dcs_freq = 122880000;

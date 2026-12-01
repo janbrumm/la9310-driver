@@ -26,6 +26,11 @@
 #define RFNM_VSPA_CAP_FDX_CONCURRENT	(1u << 2)
 #define RFNM_VSPA_CAP_CALIB		(1u << 3)
 
+/* Dedicated 30.72 MS/s Breakout RX image, private DMEM layout. */
+#define RFNM_VSPA_CAP_RX2_3072 (1u << 4)
+int rfnm_vspa_qec_dma_begin(void);
+void rfnm_vspa_qec_dma_end(void);
+
 struct rfnm_vspa_ident {
 	u32 magic;
 	u32 abi;

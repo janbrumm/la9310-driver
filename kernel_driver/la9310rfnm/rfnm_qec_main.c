@@ -31,6 +31,7 @@
 #include <linux/rfnm-api.h>
 #include <linux/rfnm-vspa.h>
 #include <la9310_pci.h>	// rfnm_la9310_mmio_fenced() - the only coupling to la9310shiva: vspa_regs MMIO must stop while the LA9310 PCIe link is down (hard reprobe)
+#include <la9310_vspa_registry.h>
 #include "rfnm_qec.h"
 
 // la9310rfnm pins its SCHED_FIFO stream threads to CPUs 1/2/3 (RX/TX/USB) and CPU 0 takes all
@@ -250,12 +251,10 @@ static int qec_dma_xfer(struct qec_state *st, u32 dmem, u32 axi, u32 bytes, u32 
 	// parked-core kernel swap corrupts the image load (the fast-swap EIO class).
 	// Stand off while the loader owns the engine; the boot_gen watch re-verifies after.
 	{
-		extern atomic_t rfnm_vspa_loader_busy;
+		int rc = rfnm_vspa_qec_dma_begin();
 
-		if (atomic_read(&rfnm_vspa_loader_busy)) {
-			st->stat_dma_err++;
-			return -EBUSY;
-		}
+		if (rc)
+			return rc;
 	}
 
 	iowrite32(1, st->vspa_regs + 4 * REG_DMA_COMPSTAT);		// W1C stale status
@@ -269,10 +268,12 @@ static int qec_dma_xfer(struct qec_state *st, u32 dmem, u32 axi, u32 bytes, u32 
 	for (w = 0; w < 1000; w++) {
 		if (ioread32(st->vspa_regs + 4 * REG_DMA_COMPSTAT) & 1) {
 			iowrite32(1, st->vspa_regs + 4 * REG_DMA_COMPSTAT);
+			rfnm_vspa_qec_dma_end();
 			return 0;
 		}
 		udelay(1);
 	}
+	rfnm_vspa_qec_dma_end();
 	st->stat_dma_err++;
 	return -ETIMEDOUT;
 }

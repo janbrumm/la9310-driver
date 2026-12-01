@@ -43,6 +43,27 @@ static int rfnm_vspa_reg_cnt;
 static int rfnm_vspa_selected = -1;	/* index loaded at the next boot_image */
 static int rfnm_vspa_running = -1;	/* index currently executing (-1 = parked/none) */
 static DEFINE_MUTEX(rfnm_vspa_reg_lock);
+/* The legacy boot path uses the stock QEC layout. Record the layout actually
+ * loaded, independently of cached registry entries which can be replaced. */
+static bool qec_layout_available = true;
+
+int rfnm_vspa_qec_dma_begin(void)
+{
+	if (!mutex_trylock(&rfnm_vspa_reg_lock))
+		return -EBUSY;
+	if (!qec_layout_available) {
+		mutex_unlock(&rfnm_vspa_reg_lock);
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rfnm_vspa_qec_dma_begin);
+
+void rfnm_vspa_qec_dma_end(void)
+{
+	mutex_unlock(&rfnm_vspa_reg_lock);
+}
+EXPORT_SYMBOL_GPL(rfnm_vspa_qec_dma_end);
 atomic_t rfnm_vspa_boot_gen = ATOMIC_INIT(0);
 EXPORT_SYMBOL_GPL(rfnm_vspa_boot_gen);
 /* set while the loader owns the VSPA DMA engine (channel 0): rfnm_qec stands off -
@@ -367,6 +388,7 @@ static int rfnm_vspa_boot_image_locked(struct la9310_dev *la9310_dev, int idx)
 	 * otherwise polls a stale completion). Removed vs rounds 3-11 (all proven
 	 * non-load-bearing or suspect by the tool's success): VCPU_RESET, zeroise,
 	 * inbox drains, HOST_FLAGS writes, STATUS W1C. */
+	qec_layout_available = false;
 	atomic_set(&rfnm_vspa_loader_busy, 1);
 	usleep_range(3000, 5000);
 	vspa_reg_write(vspadev->regs + DMA_COMP_STAT_REG_OFFSET, 0xFFFFFFFF);
@@ -408,6 +430,7 @@ static int rfnm_vspa_boot_image_locked(struct la9310_dev *la9310_dev, int idx)
 	}
 	strscpy(vspadev->eld_filename, e->id.name, VSPA_MAX_ELD_FILENAME);
 	rfnm_vspa_boot_tail(la9310_dev);
+	qec_layout_available = !rfnm_vspa_provides(idx, RFNM_VSPA_CAP_RX2_3072);
 	rfnm_vspa_running = idx;
 	atomic_inc(&rfnm_vspa_boot_gen);
 	atomic_set(&rfnm_vspa_loader_busy, 0);
