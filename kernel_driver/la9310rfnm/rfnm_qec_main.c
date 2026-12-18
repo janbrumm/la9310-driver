@@ -104,9 +104,11 @@ MODULE_PARM_DESC(use_neon, "0 = scalar slot processing");
 static int beta_q8 = 64;
 module_param(beta_q8, int, 0644);
 MODULE_PARM_DESC(beta_q8, "model damping per solve, Q8 (64 = 0.25)");
-static int qec_enable = 1;
+// Default off: the lanes are used as independent real inputs, where a cross-lane I/Q
+// correction would mix them. Set 1 at runtime for complex I/Q use.
+static int qec_enable = 0;
 module_param(qec_enable, int, 0644);
-MODULE_PARM_DESC(qec_enable, "0 = freeze (no estimation, no writes)");
+MODULE_PARM_DESC(qec_enable, "0 = freeze (no estimation, no writes; default), 1 = run");
 static int verbose = 1;
 module_param(verbose, int, 0644);
 

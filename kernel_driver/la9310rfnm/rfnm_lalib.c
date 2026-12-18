@@ -688,10 +688,12 @@ struct rfnm_la9310_dcs_plan {
 	uint32_t caps;		// VSPA kernel capabilities this plan requires
 };
 
-static bool rx2_image;
+// Default on: RX-only sessions at 30.72 MS/s on the Breakout's channels 0/1 run the RX2
+// image; every other plan (TX, other rates, other daughterboards) still uses stock.
+static bool rx2_image = true;
 static bool rx2_breakout_slot0;
 module_param(rx2_image, bool, 0644);
-MODULE_PARM_DESC(rx2_image, "Select the dedicated RX-only Breakout image at 30.72 MS/s");
+MODULE_PARM_DESC(rx2_image, "Select the dedicated RX-only Breakout image at 30.72 MS/s (default Y)");
 
 // Pure DCS/chain planner - the ladder math only, no hardware access, no bookkeeping. Split out of
 // rfnm_la9310_stream so SET_SAMP_RATE can validate a rate at set time with exactly the
